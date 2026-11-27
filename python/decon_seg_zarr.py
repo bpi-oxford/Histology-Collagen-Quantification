@@ -18,6 +18,13 @@ Design:
     processes; all zarr writes stay serialized on the main process to avoid
     a cross-process shard read-modify-write race (same pattern as
     stream_czi_to_ome_zarr's tile ingestion).
+  - Outputs are Zarr v3 *sharded* arrays (--shard-size, default 8192 =
+    8x8 inner 1024^2 chunks per shard file). Unsharded outputs were ~40k
+    files per sample, which made copying/reading over SMB (RFS, Ceph)
+    crawl at a few MB/s. Chunks are processed in shard order and buffered
+    per shard in memory (see _ShardedWriter), so each shard file is
+    written exactly once instead of being read-modify-written once per
+    inner chunk.
 
 Outputs (plain, single-resolution Zarr v3 arrays, not multiscale pyramids --
 these are analysis outputs at one fixed working resolution, not raw data
@@ -34,6 +41,7 @@ import argparse
 import json
 import multiprocessing
 import os
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 
 import numpy as np
@@ -70,6 +78,9 @@ def get_args():
                          help="Number of classes for multi-level Otsu thresholding")
     parser.add_argument("-c", "--class", dest="class_id", default=0, type=int, metavar="INT",
                          help="Selected threshold class ID (0 matches seg.py's default and the verified 2023 run)")
+    parser.add_argument("--shard-size", dest="shard_size", default=8192, type=int, metavar="INT",
+                         help="Y/X shard size of the psr/mask/collagen output arrays, rounded up to a "
+                              "multiple of the chunk size (default 8192; 0 = unsharded, one file per chunk)")
     parser.add_argument("--no-parallel", dest="parallel", action="store_false", default=True,
                          help="Disable parallel chunk processing (default: parallel enabled)")
     parser.add_argument("--n-workers", dest="n_workers", default=None, type=int, metavar="INT",
@@ -86,6 +97,76 @@ def _read_level_scales(root):
 def _to_hwc(czyx_array):
     """(C, 1, H, W) -> (H, W, C), squeezing the singleton Z axis."""
     return np.transpose(czyx_array[:, 0, :, :], (1, 2, 0))
+
+
+def _shard_shape(chunk_hw, shard_size):
+    """Round shard_size up to a whole number of chunks per axis (zarr
+    requires shard shape to be divisible by the inner chunk shape)."""
+    return tuple(-(-shard_size // c) * c for c in chunk_hw)
+
+
+def _shard_key(region, shard_hw):
+    return (region[-2].start // shard_hw[0], region[-1].start // shard_hw[1])
+
+
+class _ShardedWriter:
+    """
+    Buffers per-chunk results for each shard and writes the shard to every
+    output array in one call once all of that shard's chunk regions have
+    been accounted for (including tissue-free regions, which contribute
+    nothing). Writing inner chunks one at a time into a sharded array would
+    otherwise re-read and re-write the whole shard file per chunk.
+
+    Shards that never receive any data are never written, and all-fill
+    inner chunks are skipped by zarr (write_empty_chunks=False), so the
+    stored content is identical to the previous unsharded writer.
+
+    Memory: one buffer per *open* shard (psr uint16 + mask + collagen
+    uint8 = 256MB at 8192^2). Regions are submitted in shard order, so only
+    the shard(s) straddling the bounded in-flight window are open at once.
+    """
+
+    def __init__(self, arrays, shard_hw, regions):
+        self.arrays = arrays  # name -> zarr array
+        self.shard_hw = shard_hw
+        self.expected = Counter(_shard_key(r, shard_hw) for r in regions)
+        self.seen = Counter()
+        self.buffers = {}
+
+    def _shard_bounds(self, key):
+        h, w = next(iter(self.arrays.values())).shape
+        y0, x0 = key[0] * self.shard_hw[0], key[1] * self.shard_hw[1]
+        return slice(y0, min(y0 + self.shard_hw[0], h)), slice(x0, min(x0 + self.shard_hw[1], w))
+
+    def add(self, region, chunks):
+        """chunks: name -> 2D ndarray for this region, or None if no tissue."""
+        key = _shard_key(region, self.shard_hw)
+        if chunks is not None:
+            if key not in self.buffers:
+                ys, xs = self._shard_bounds(key)
+                shape = (ys.stop - ys.start, xs.stop - xs.start)
+                self.buffers[key] = {name: np.full(shape, arr.fill_value, dtype=arr.dtype)
+                                     for name, arr in self.arrays.items()}
+            ys, xs = self._shard_bounds(key)
+            ry = slice(region[-2].start - ys.start, region[-2].stop - ys.start)
+            rx = slice(region[-1].start - xs.start, region[-1].stop - xs.start)
+            for name, data in chunks.items():
+                self.buffers[key][name][ry, rx] = data
+        self.seen[key] += 1
+        if self.seen[key] == self.expected[key]:
+            self._flush(key)
+
+    def _flush(self, key):
+        buf = self.buffers.pop(key, None)
+        if buf is None:
+            return
+        ys, xs = self._shard_bounds(key)
+        for name, arr in self.arrays.items():
+            arr[ys, xs] = buf[name]
+
+    def close(self):
+        if self.buffers:
+            raise RuntimeError(f"{len(self.buffers)} shard(s) never completed: {sorted(self.buffers)}")
 
 
 def main(args):
@@ -123,24 +204,28 @@ def main(args):
     data_zarr_path = os.path.dirname(args.input.rstrip("/"))
     ensure_zarr_root_group(data_zarr_path)
 
-    psr_out = zarr.create_array(os.path.join(data_zarr_path, "psr"), shape=target_hw,
-                                 dtype=np.uint16, chunks=chunk_hw, overwrite=True)
-    mask_out = zarr.create_array(os.path.join(data_zarr_path, "mask"), shape=target_hw,
-                                  dtype=np.uint8, chunks=chunk_hw, overwrite=True)
-    collagen_out = zarr.create_array(os.path.join(data_zarr_path, "collagen"), shape=target_hw,
-                                      dtype=np.uint8, chunks=chunk_hw, overwrite=True)
+    if args.shard_size > 0:
+        shard_hw = _shard_shape(chunk_hw, args.shard_size)
+        shards = shard_hw
+    else:
+        shard_hw, shards = chunk_hw, None  # one "shard" per chunk == plain chunked writes
+    log(f"Output arrays: chunks {chunk_hw}, shards {shards}")
+
+    def _create(name, dtype):
+        return zarr.create_array(os.path.join(data_zarr_path, name), shape=target_hw, dtype=dtype,
+                                 chunks=chunk_hw, shards=shards, overwrite=True)
 
     tiled_res = {"x0": [], "y0": [], "x1": [], "y1": [], "collagen (px^2)": [],
                  "tissue (px^2)": [], "collagen vs tissue (%)": []}
 
-    def _record_and_write(result):
+    def _record_and_write(region, result):
         if result is None:
+            writer.add(region, None)
             return
-        region = result["region"]
         y_sl, x_sl = region[-2], region[-1]
-        psr_out[y_sl, x_sl] = result["psr_chunk"]
-        mask_out[y_sl, x_sl] = result["mask_chunk"]
-        collagen_out[y_sl, x_sl] = result["collagen_chunk"]
+        writer.add(region, {"psr": result["psr_chunk"],
+                            "mask": result["mask_chunk"],
+                            "collagen": result["collagen_chunk"]})
 
         collagen_px = int(np.sum(result["collagen_chunk"]))
         tissue_px = int(np.sum(result["mask_chunk"]))
@@ -152,7 +237,14 @@ def main(args):
         tiled_res["tissue (px^2)"].append(tissue_px)
         tiled_res["collagen vs tissue (%)"].append(collagen_px / tissue_px * 100)
 
-    regions = list(iter_chunk_regions(target_shape, target_arr.chunks))
+    # Shard-major order so each shard's chunks complete close together and
+    # the writer only ever holds a few shard buffers.
+    regions = sorted(iter_chunk_regions(target_shape, target_arr.chunks),
+                     key=lambda r: (_shard_key(r, shard_hw), r[-2].start, r[-1].start))
+    writer = _ShardedWriter({"psr": _create("psr", np.uint16),
+                             "mask": _create("mask", np.uint8),
+                             "collagen": _create("collagen", np.uint8)},
+                            shard_hw, regions)
     log(f"{len(regions)} chunks to process at level {target_level} (shape {target_hw})")
 
     if args.parallel and len(regions) > 1:
@@ -177,7 +269,11 @@ def main(args):
                 region = next(regions_iter, None)
                 if region is None:
                     return None
-                return executor.submit(_decon_seg_one_region, region)
+                future = executor.submit(_decon_seg_one_region, region)
+                future_regions[future] = region
+                return future
+
+            future_regions = {}
 
             pending = set()
             for _ in range(max_pending):
@@ -190,7 +286,7 @@ def main(args):
             while pending:
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
-                    _record_and_write(future.result())
+                    _record_and_write(future_regions.pop(future), future.result())
                     pbar.update(1)
                     next_future = _submit_next()
                     if next_future is not None:
@@ -201,16 +297,17 @@ def main(args):
             rgb_chunk = _to_hwc(np.asarray(target_arr[region]))
             mask_chunk = crop_and_resize_mask_for_region(tissue_mask_coarse, target_hw, region)
             if np.sum(mask_chunk) == 0:
+                _record_and_write(region, None)
                 continue
             psr_chunk = deconvolve_chunk(rgb_chunk, stain_matrix, stain_index=0)
             collagen_chunk = threshold_chunk(psr_chunk, mask_chunk, threshold)
-            _record_and_write({
-                "region": region,
+            _record_and_write(region, {
                 "psr_chunk": psr_chunk.astype(np.uint16),
                 "mask_chunk": mask_chunk,
                 "collagen_chunk": collagen_chunk,
             })
 
+    writer.close()
     log("Writing res.csv...")
     pd.DataFrame.from_dict(tiled_res).to_csv(os.path.join(args.output_dir, "res.csv"), index=False)
     log(f"Wrote outputs to {args.output_dir}")

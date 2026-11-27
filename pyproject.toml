@@ -69,6 +69,7 @@ decon = { cmd = "bash python/decon.sh", description = "Run interactive color dec
 seg = { cmd = "bash python/seg.sh", description = "Run interactive segmentation workflow" }
 notebook = { cmd = "jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root", description = "Start Jupyter Lab server" }
 install = { cmd = "pip install -e .", description = "Install package in editable mode" }
+test = { cmd = "pytest tests -v", description = "Run pipeline unit tests (sharded zarr writing/resharding)" }
 test-pyhisto = { cmd = "pytest dependency/pyHisto/tests -v", description = "Run pyHisto unit/integration tests" }
 benchmark-czi = { cmd = "python benchmark/benchmark_czi_loading.py", description = "Benchmark CZI tile loading strategies (pass a .czi path as an arg)" }
 pipeline = { cmd = "bash -c 'mkdir -p log && snakemake --cores 4 -p \"$@\" 2>&1 | tee \"log/pipeline_$(date +%Y%m%dT%H%M%S).log\"' _", description = "Run the Snakemake pipeline, tee'd to a timestamped file under ./log/ (pass --configfile config/<cohort>.yaml and any target paths)" }

@@ -24,6 +24,9 @@ tile_size: 2048
 padding: 0
 classes: 4
 class_id: 0  # matches seg.py default and the 2023 notebook run (thresholds[0]), not CLAUDE.md's "-c 1" example
+# Shard size (px) for the decon_seg_zarr outputs (psr/mask/collagen): 8x8
+# inner 1024^2 chunks per shard file, ~200 files/array instead of ~13k.
+output_shard_size: 8192
 
 # export_roi.py params
 # NOTE: collagen.ome.tiff is already at the (possibly downsampled) `scaling`

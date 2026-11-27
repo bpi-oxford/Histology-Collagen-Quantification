@@ -108,6 +108,9 @@ rule decon_seg_zarr:
         scaling=config["scaling"],
         classes=config["classes"],
         class_id=config["class_id"],
+        # psr/mask/collagen are written as sharded Zarr v3 too (same SMB
+        # file-count reasoning as zarr_shard_size above); 0 = unsharded.
+        output_shard_size=config.get("output_shard_size", 8192),
     shell:
         """
         python3 python/decon_seg_zarr.py \
@@ -116,7 +119,8 @@ rule decon_seg_zarr:
             --stain_map {params.stain_map} \
             -s {params.scaling} \
             --classes {params.classes} \
-            -c {params.class_id}
+            -c {params.class_id} \
+            --shard-size {params.output_shard_size}
         """
 
 rule summary:
